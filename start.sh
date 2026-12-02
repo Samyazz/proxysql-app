@@ -65,8 +65,9 @@ THREADS="${PROXYSQL_THREADS:-$(nproc)}"
 #   MariaDB:    10, 11, 12, ...
 #   PostgreSQL: primary 20, 22, 24, ...; read replicas 21, 23, 25, ...
 # A service whose user name is already taken by an earlier service of the same
-# protocol cannot be told apart and is skipped (e.g. two PostgreSQL services
-# both with the default user `db`).
+# protocol cannot be told apart by user (e.g. two PostgreSQL services both with
+# the default user `db`): it still gets its hostgroups, but no user. Create a
+# differently named user in it and register that user with PROXYSQL_ADMIN_SQL.
 
 mysql_servers=() mysql_users=()
 pgsql_servers=() pgsql_users=() pgsql_rules=()
@@ -88,25 +89,21 @@ for svc in "${candidates[@]}"; do
 
   case "$cs" in
     mysql://*)
-      if [[ -n "${mysql_seen[$user]:-}" ]]; then
-        log "skipping MariaDB service ${svc}: its user ${user} is already used by service ${mysql_seen[$user]}"
-        continue
-      fi
-      mysql_seen[$user]=$svc
       port=$(var "$svc" port); port="${port:-3306}"
       database=$(var "$svc" dbName); database="${database:-$svc}"
       mysql_servers+=("{ hostgroup=${mysql_hg}, address=$(q "$host"), port=${port}, max_connections=${MYSQL_BACKEND_MAX_CONNECTIONS}, comment=$(q "$svc") }")
-      mysql_users+=("{ username=$(q "$user"), password=$(q "$password"), default_hostgroup=${mysql_hg}, default_schema=$(q "$database"), active=1 }")
-      log "MariaDB service ${svc}: ${host}:${port}, user ${user} -> hostgroup ${mysql_hg}, ProxySQL port ${MYSQL_PORT}"
-      [[ -z "$mysql_first" ]] && mysql_first=$svc
+      if [[ -n "${mysql_seen[$user]:-}" ]]; then
+        log "MariaDB service ${svc}: ${host}:${port} -> hostgroup ${mysql_hg}, NO USER: its user ${user}" \
+            "is already routed to service ${mysql_seen[$user]}"
+      else
+        mysql_seen[$user]=$svc
+        mysql_users+=("{ username=$(q "$user"), password=$(q "$password"), default_hostgroup=${mysql_hg}, default_schema=$(q "$database"), active=1 }")
+        log "MariaDB service ${svc}: ${host}:${port}, user ${user} -> hostgroup ${mysql_hg}, ProxySQL port ${MYSQL_PORT}"
+        [[ -z "$mysql_first" ]] && mysql_first=$svc
+      fi
       mysql_hg=$((mysql_hg + 1))
       ;;
     postgresql://*)
-      if [[ -n "${pgsql_seen[$user]:-}" ]]; then
-        log "skipping PostgreSQL service ${svc}: its user ${user} is already used by service ${pgsql_seen[$user]}"
-        continue
-      fi
-      pgsql_seen[$user]=$svc
       port=$(var "$svc" port); port="${port:-5432}"
       # The replica port exists only on highly-available services. Without
       # it, the reader hostgroup holds the primary, so the reader port and
@@ -115,15 +112,22 @@ for svc in "${candidates[@]}"; do
       writer=$pgsql_hg reader=$((pgsql_hg + 1))
       pgsql_servers+=("{ hostgroup=${writer}, address=$(q "$host"), port=${port}, max_connections=${PGSQL_BACKEND_MAX_CONNECTIONS}, comment=$(q "${svc} primary") }")
       pgsql_servers+=("{ hostgroup=${reader}, address=$(q "$host"), port=${replica_port:-$port}, max_connections=${PGSQL_BACKEND_MAX_CONNECTIONS}, comment=$(q "${svc} read replicas") }")
-      pgsql_users+=("{ username=$(q "$user"), password=$(q "$password"), default_hostgroup=${writer}, active=1 }")
-      # This user's connections to ProxySQL's reader port go to the replicas.
-      pgsql_rules+=("{ rule_id=$((100 + writer)), active=1, username=$(q "$user"), proxy_port=${PGSQL_READER_PORT}, destination_hostgroup=${reader}, apply=1, comment=$(q "${svc} reader port") }")
       note=""
       [[ -z "$replica_port" ]] && note=" (single-node service: the primary)"
-      log "PostgreSQL service ${svc}: ${host}:${port}, user ${user} -> hostgroup ${writer}" \
-          "(ProxySQL port ${PGSQL_PORT}), read replicas ${host}:${replica_port:-$port}${note}" \
-          "-> hostgroup ${reader} (ProxySQL port ${PGSQL_READER_PORT})"
-      [[ -z "$pgsql_first" ]] && pgsql_first=$svc
+      if [[ -n "${pgsql_seen[$user]:-}" ]]; then
+        log "PostgreSQL service ${svc}: ${host}:${port} -> hostgroup ${writer}, read replicas" \
+            "${host}:${replica_port:-$port}${note} -> hostgroup ${reader}, NO USER: its user ${user}" \
+            "is already routed to service ${pgsql_seen[$user]}"
+      else
+        pgsql_seen[$user]=$svc
+        pgsql_users+=("{ username=$(q "$user"), password=$(q "$password"), default_hostgroup=${writer}, active=1 }")
+        # This user's connections to ProxySQL's reader port go to the replicas.
+        pgsql_rules+=("{ rule_id=$((100 + writer)), active=1, username=$(q "$user"), proxy_port=${PGSQL_READER_PORT}, destination_hostgroup=${reader}, apply=1, comment=$(q "${svc} reader port") }")
+        log "PostgreSQL service ${svc}: ${host}:${port}, user ${user} -> hostgroup ${writer}" \
+            "(ProxySQL port ${PGSQL_PORT}), read replicas ${host}:${replica_port:-$port}${note}" \
+            "-> hostgroup ${reader} (ProxySQL port ${PGSQL_READER_PORT})"
+        [[ -z "$pgsql_first" ]] && pgsql_first=$svc
+      fi
       pgsql_hg=$((pgsql_hg + 2))
       ;;
   esac
@@ -252,7 +256,7 @@ chmod 600 "${CNF}.tmp"
 mv -f "${CNF}.tmp" "$CNF"
 
 log "starting $(proxysql --version 2>/dev/null | grep -m1 'ProxySQL version')" \
-    "(MariaDB services: ${#mysql_users[@]}, PostgreSQL services: ${#pgsql_users[@]})"
+    "(MariaDB services: ${#mysql_servers[@]}, PostgreSQL services: $(( ${#pgsql_servers[@]} / 2 )))"
 # -f: stay in the foreground, -e: no restarting angel process (Zerops restarts
 # the container when ProxySQL dies), --initial: rebuild the configuration
 # database from proxysql.cnf on every start, --idle-threads: idle client

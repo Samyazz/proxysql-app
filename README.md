@@ -2,9 +2,9 @@
 
 <!-- #ZEROPS_EXTRACT_START:intro# -->
 [ProxySQL](https://proxysql.com/) 3.0 (Stable series) on a [Zerops](https://zerops.io) Ubuntu runtime service,
-in front of the Zerops managed MariaDB and PostgreSQL services of the project: connection pooling and
-multiplexing, query routing and rules, query statistics, and the same ports and credentials as the
-databases themselves.
+in front of every Zerops managed MariaDB and PostgreSQL service of the project, discovered automatically on
+start: connection pooling and multiplexing, query routing and rules, query statistics, and the same ports
+and credentials as the databases themselves.
 <!-- #ZEROPS_EXTRACT_END:intro# -->
 
 ⬇️ **Full recipe page and deploy with one-click**
@@ -18,8 +18,8 @@ The recipe's import YAMLs create the services and point them here with `buildFro
 
 | File          | Purpose                                                                                       |
 |---------------|-----------------------------------------------------------------------------------------------|
-| `zerops.yaml` | Build and runtime configuration: ProxySQL from its official apt repository, ports, and the variables that wire it to the `mariadb` and `postgresql` services |
-| `start.sh`    | Renders `proxysql.cnf` from the environment, starts ProxySQL in the foreground, applies `PROXYSQL_ADMIN_SQL`, signals readiness |
+| `zerops.yaml` | Build and runtime configuration: ProxySQL from its official apt repository, ports |
+| `start.sh`    | Discovers the database services, renders `proxysql.cnf`, starts ProxySQL in the foreground, applies `PROXYSQL_ADMIN_SQL`, signals readiness |
 
 <!-- #ZEROPS_EXTRACT_START:maintenance-guide# -->
 
@@ -29,26 +29,37 @@ The recipe's import YAMLs create the services and point them here with `buildFro
   configuration database from it (`proxysql --initial`). All containers of the service end up with the same
   configuration, so the service scales horizontally. A deploy starts the new containers, waits until they are
   ready, then stops the old ones; client connections open on an old container are closed at that moment.
-- **Backends are the managed services.** ProxySQL connects to the service endpoints `mariadb:3306`,
-  `postgresql:5432` and, on highly-available PostgreSQL, `postgresql:5433` (read replicas). Failover inside the
-  database clusters stays with Zerops; ProxySQL reconnects to the endpoint.
-- **Same ports, same users.** ProxySQL listens on the databases' own ports and accepts the managed services'
-  users (`${mariadb_user}`, `${postgresql_user}`) with their passwords, using them for the backend connections
-  as well. The MariaDB and PostgreSQL protocols are served by ProxySQL's two independent modules.
+- **Discovery without an API token.** The project variable `envIsolation` contains `service@proxysql`, so
+  every service exposes its variables to this service, prefixed with its hostname (`mariadb_user`,
+  `db_password`, …). On start, `start.sh` finds the services whose `connectionString` is `mysql://…`
+  (MariaDB) or `postgresql://…` (PostgreSQL), whatever their hostnames, and takes their hostname, port,
+  user, password, database name and, on highly-available PostgreSQL, replica port. Other services are
+  ignored. The runtime log lists every service found and its hostgroups. Variables are read on start:
+  restart the service after adding or removing a database service or rotating a database password.
+- **Backends are the managed service endpoints.** Failover inside the database clusters stays with Zerops;
+  ProxySQL reconnects to the endpoint.
+- **Same ports, same users, routing by user.** ProxySQL listens on the databases' own ports and accepts each
+  service's user with its password, using them for the backend connection as well, so the user decides the
+  database service. Two services of one protocol with the same user cannot be told apart: the first by
+  hostname is served, the others are skipped with a log message (e.g. a second PostgreSQL service, whose
+  default user is also `db`; create a differently named user there and add it with `PROXYSQL_ADMIN_SQL`).
 
-| ProxySQL port | Protocol   | Routed to                                   | Hostgroup |
-|---------------|------------|---------------------------------------------|-----------|
-| `3306`        | MySQL      | `mariadb:3306`                              | 10        |
-| `5432`        | PostgreSQL | `postgresql:5432`, the primary               | 20        |
-| `5433`        | PostgreSQL | `postgresql:5433`, the read replicas (HA); the primary on single-node services | 21 |
-| `6032`        | MySQL      | ProxySQL admin                               |           |
-| `6132`        | PostgreSQL | ProxySQL admin                               |           |
+Services sorted by hostname get consecutive hostgroups:
 
-- **Version reporting.** ProxySQL answers the client handshake itself, so `start.sh` reads the backends' real
-  versions at startup and reports them to clients (ORMs pick their dialect by it, e.g. MariaDB vs. MySQL).
+| ProxySQL port | Protocol   | Routed to                                                    | Hostgroups     |
+|---------------|------------|--------------------------------------------------------------|----------------|
+| `3306`        | MySQL      | the MariaDB service of the user                              | 10, 11, …      |
+| `5432`        | PostgreSQL | the primary of the PostgreSQL service of the user            | 20, 22, …      |
+| `5433`        | PostgreSQL | its read replicas (HA); the primary on single-node services  | 21, 23, …      |
+| `6032`        | MySQL      | ProxySQL admin                                               |                |
+| `6132`        | PostgreSQL | ProxySQL admin                                               |                |
+
+- **Version reporting.** ProxySQL answers the client handshake itself, so `start.sh` reads the real version
+  of the first service of each protocol at startup and reports it to clients (ORMs pick their dialect by
+  it, e.g. MariaDB vs. MySQL).
 - **IPv4 and IPv6.** Zerops service hostnames resolve to both; ProxySQL listens on both.
-- **Missing service, disabled protocol.** If the project has no `mariadb` (or `postgresql`) service, the
-  references in `zerops.yaml` stay unresolved and that protocol is left unconfigured.
+- **Nothing found, no start.** Without any MariaDB or PostgreSQL service visible, the start fails with a
+  message about `envIsolation`.
 
 ## Connecting applications
 
@@ -96,13 +107,20 @@ INSERT INTO mysql_query_rules (rule_id, active, match_digest, cache_ttl, apply)
   VALUES (1, 1, '^SELECT .* FROM report_', 5000, 1);
 LOAD MYSQL QUERY RULES TO RUNTIME;
 
--- An additional PostgreSQL user created in the database (CREATE ROLE ... LOGIN PASSWORD ...)
-INSERT INTO pgsql_users (username, password, default_hostgroup) VALUES ('reporting', '<password>', 21);
+-- A user created in a second PostgreSQL service, whose default user `db` is already routed to the
+-- first one (CREATE ROLE app2 LOGIN PASSWORD '...' there). The runtime log shows the service's
+-- hostgroups, e.g. 22 (primary) and 23 (read replicas).
+INSERT INTO pgsql_users (username, password, default_hostgroup) VALUES ('app2', '<password>', 22);
+INSERT INTO pgsql_query_rules (rule_id, active, username, proxy_port, destination_hostgroup, apply)
+  VALUES (2, 1, 'app2', 5433, 23, 1);
 LOAD PGSQL USERS TO RUNTIME;
+LOAD PGSQL QUERY RULES TO RUNTIME;
 ```
 
-Rule IDs 100 and up are used by the generated configuration. To change the generated part itself, fork
-this repository, edit `start.sh` and deploy your fork to the `proxysql` service.
+Hostgroups are assigned in hostname order, so adding a database service can renumber those of services
+sorted after it; check the runtime log after such a change. Rule IDs 100 and up are used by the generated
+configuration. To change the generated part itself, fork this repository, edit `start.sh` and deploy your
+fork to the `proxysql` service.
 
 ## Administration
 
