@@ -122,9 +122,9 @@ SELECT count_star, sum_time, digest_text FROM stats_mysql_query_digest ORDER BY 
 - **PostgreSQL protocol support is younger than the MySQL one.** ProxySQL 3.0.x does not support, among
   others, `LISTEN`/`NOTIFY`, named portals (cursor-based fetching, e.g. JDBC `setFetchSize`), the extended
   protocol `Flush` message, and mixed per-column result formats. Simple and extended queries, prepared
-  statements, transactions and `COPY ... FROM STDIN` work. Java clients that hit portal errors work with
-  `preferQueryMode=simple`; for Go's pgx use text result formats or `QueryExecModeSimpleProtocol`. Connect
-  directly to `postgresql:5432` for anything else.
+  statements, transactions and `COPY ... FROM STDIN` over the simple protocol work. Java clients that hit
+  portal errors work with `preferQueryMode=simple`; for Go's pgx use text result formats or
+  `QueryExecModeSimpleProtocol`. Connect directly to `postgresql:5432` for anything else.
 - **Multiplexing is disabled per session** when a session creates temporary tables, uses user variables,
   `LOCK`, `GET_LOCK()` or `SQL_CALC_FOUND_ROWS` (MySQL), or keeps a transaction open; such sessions keep their
   backend connection, as without a proxy.

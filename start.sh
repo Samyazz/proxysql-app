@@ -188,8 +188,10 @@ log "starting $(proxysql --version 2>/dev/null | grep -m1 'ProxySQL version')" \
     "(MySQL protocol: ${mysql_on}, PostgreSQL protocol: ${pgsql_on})"
 # -f: stay in the foreground, -e: no restarting angel process (Zerops restarts
 # the container when ProxySQL dies), --initial: rebuild the configuration
-# database from proxysql.cnf on every start.
-proxysql -f -e --initial --no-version-check -c "$CNF" -D "$DATADIR" &
+# database from proxysql.cnf on every start, --idle-threads: idle client
+# connections (typical for pooled application connections) are handled by
+# auxiliary threads instead of the workers.
+proxysql -f -e --initial --idle-threads --no-version-check -c "$CNF" -D "$DATADIR" &
 PROXYSQL_PID=$!
 
 shutdown() {
