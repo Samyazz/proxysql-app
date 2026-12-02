@@ -26,6 +26,11 @@ resolved() { [[ -n "${1:-}" && "$1" != *'${'* ]]; }
 # libconfig string literal: backslashes and double quotes escaped.
 q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 
+# Listen on IPv4 and IPv6 separately: Zerops service hostnames resolve to
+# both, clients try the IPv6 address first, and ProxySQL sets IPV6_V6ONLY,
+# so an IPv6 wildcard alone would not accept IPv4 connections.
+ifaces() { printf '0.0.0.0:%s;[::]:%s' "$1" "$1"; }
+
 # Hostgroups. The numbers appear in query rules, keep them stable.
 MYSQL_HG=10        # MariaDB service endpoint
 PGSQL_WRITER_HG=20 # PostgreSQL primary (service port 5432)
@@ -92,18 +97,19 @@ errorlog=""
 
 admin_variables=
 {
-  # "admin" may only log in from localhost (ProxySQL rule), "radmin" from
-  # anywhere in the project's private network or over the Zerops VPN.
+  # "admin" and "stats" may only log in from localhost (ProxySQL rule),
+  # "radmin" and the read-only "rstats" from anywhere in the project's
+  # private network or over the Zerops VPN.
   admin_credentials=$(q "admin:${ADMIN_PASSWORD};radmin:${ADMIN_PASSWORD}")
-  stats_credentials=$(q "stats:${ADMIN_PASSWORD}")
-  mysql_ifaces="0.0.0.0:6032"
-  pgsql_ifaces="0.0.0.0:6132"
+  stats_credentials=$(q "stats:${ADMIN_PASSWORD};rstats:${ADMIN_PASSWORD}")
+  mysql_ifaces="$(ifaces 6032)"
+  pgsql_ifaces="$(ifaces 6132)"
 }
 
 mysql_variables=
 {
   threads=${THREADS}
-  interfaces="0.0.0.0:${MYSQL_PORT}"
+  interfaces="$(ifaces "$MYSQL_PORT")"
   server_version=$(q "$mysql_version")
   default_schema="information_schema"
   monitor_username=$(q "${mysqlUser:-monitor}")
@@ -123,7 +129,7 @@ mysql_variables=
 pgsql_variables=
 {
   threads=${THREADS}
-  interfaces="0.0.0.0:${PGSQL_PORT};0.0.0.0:${PGSQL_READER_PORT}"
+  interfaces="$(ifaces "$PGSQL_PORT");$(ifaces "$PGSQL_READER_PORT")"
   server_version=$(q "$pgsql_version")
   monitor_username=$(q "${pgsqlUser:-monitor}")
   monitor_password=$(q "${pgsqlPassword:-monitor}")

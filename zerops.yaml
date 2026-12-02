@@ -53,7 +53,7 @@ zerops:
         - port: 5433
           description: PostgreSQL protocol, routed to the PostgreSQL read replicas
         # ProxySQL admin interface (MySQL and PostgreSQL protocol), user
-        # `radmin` (or `stats` for read-only statistics), password in the
+        # `radmin` (or `rstats` for read-only statistics), password in the
         # ADMIN_PASSWORD secret.
         - port: 6032
           description: ProxySQL admin, MySQL protocol
@@ -77,14 +77,5 @@ zerops:
         pgsqlUser: ${postgresql_user}
         pgsqlPassword: ${postgresql_password}
         pgsqlDatabase: ${postgresql_dbName}
-
-        # For other services, in the style of the managed databases'
-        # variables: e.g. DATABASE_URL: ${proxysql_postgresqlConnectionString}
-        mysqlPort: "3306"
-        postgresqlPort: "5432"
-        postgresqlReplicasPort: "5433"
-        mysqlConnectionString: mysql://${mariadb_user}:${mariadb_password}@proxysql:3306/${mariadb_hostname}
-        postgresqlConnectionString: postgresql://${postgresql_user}:${postgresql_password}@proxysql:5432/${postgresql_dbName}
-        postgresqlConnectionStringReplicas: postgresql://${postgresql_user}:${postgresql_password}@proxysql:5433/${postgresql_dbName}
       start: ./start.sh
       # start.sh is deployed to /var/www (the default working directory).
