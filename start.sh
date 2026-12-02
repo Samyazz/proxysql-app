@@ -115,6 +115,14 @@ mysql_variables=
   monitor_username=$(q "${mysqlUser:-monitor}")
   monitor_password=$(q "${mysqlPassword:-monitor}")
   monitor_enabled=${mysql_on}
+  # Highly-available Zerops MariaDB is a Galera cluster behind proxies that
+  # send reads to other nodes than writes, so in autocommit mode a SELECT can
+  # miss a row the same session has just inserted. wsrep_sync_wait=1 makes
+  # reads wait until their node has applied every earlier commit. Set on each
+  # backend connection when it is opened (a client's own SET of this variable
+  # does not reach the backend through ProxySQL). Harmless without Galera.
+  # MYSQL_INIT_CONNECT="" turns it off.
+  init_connect=$(q "${MYSQL_INIT_CONNECT-SET SESSION wsrep_sync_wait=1}")
   # Zerops proxies in front of highly-available databases close connections
   # idle for 60 minutes; ping idle backend connections well before that and
   # recycle them every 30 minutes.

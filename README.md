@@ -27,7 +27,8 @@ The recipe's import YAMLs create the services and point them here with `buildFro
 
 - **Stateless containers.** Every start renders `proxysql.cnf` from the environment and builds a fresh
   configuration database from it (`proxysql --initial`). All containers of the service end up with the same
-  configuration, so the service scales horizontally and deploys replace containers one by one.
+  configuration, so the service scales horizontally. A deploy starts the new containers, waits until they are
+  ready, then stops the old ones; client connections open on an old container are closed at that moment.
 - **Backends are the managed services.** ProxySQL connects to the service endpoints `mariadb:3306`,
   `postgresql:5432` and, on highly-available PostgreSQL, `postgresql:5433` (read replicas). Failover inside the
   database clusters stays with Zerops; ProxySQL reconnects to the endpoint.
@@ -45,28 +46,32 @@ The recipe's import YAMLs create the services and point them here with `buildFro
 
 - **Version reporting.** ProxySQL answers the client handshake itself, so `start.sh` reads the backends' real
   versions at startup and reports them to clients (ORMs pick their dialect by it, e.g. MariaDB vs. MySQL).
+- **IPv4 and IPv6.** Zerops service hostnames resolve to both; ProxySQL listens on both.
 - **Missing service, disabled protocol.** If the project has no `mariadb` (or `postgresql`) service, the
   references in `zerops.yaml` stay unresolved and that protocol is left unconfigured.
 
-## Variables for other services
+## Connecting applications
 
-| Variable                              | Content                                                    |
-|---------------------------------------|------------------------------------------------------------|
-| `mysqlConnectionString`               | `mysql://<mariadb user>:…@proxysql:3306/<database>`        |
-| `postgresqlConnectionString`          | `postgresql://<postgresql user>:…@proxysql:5432/<database>`|
-| `postgresqlConnectionStringReplicas`  | the same on port `5433`, read replicas                     |
-| `mysqlPort`, `postgresqlPort`, `postgresqlReplicasPort` | `3306`, `5432`, `5433`                   |
+Point the application at the host `proxysql` with the databases' own users and passwords, built from the
+managed services' variables in the application's `zerops.yaml`:
 
-Reference them from your app's `zerops.yaml`, e.g. `DATABASE_URL: ${proxysql_postgresqlConnectionString}`.
-TLS is optional on the client side (ProxySQL generates a certificate per container); backend connections are
-plaintext inside the project's private network, as the managed databases expect.
+```yaml
+MYSQL_URL: mysql://${mariadb_user}:${mariadb_password}@proxysql:3306/${mariadb_hostname}
+POSTGRES_URL: postgresql://${postgresql_user}:${postgresql_password}@proxysql:5432/${postgresql_dbName}
+POSTGRES_READ_URL: postgresql://${postgresql_user}:${postgresql_password}@proxysql:5433/${postgresql_dbName}
+```
+
+The `proxysql` service does not publish such connection strings itself, because Zerops does not resolve
+references nested in another service's variables. TLS is optional on the client side (ProxySQL generates a
+certificate per container); backend connections are plaintext inside the project's private network, as the
+managed databases expect.
 
 ## Configuration
 
 | Where                                     | What                                                                  |
 |-------------------------------------------|-----------------------------------------------------------------------|
 | `proxysql=3.0.13` in `run.prepareCommands` | ProxySQL version. Written literally so that changing it rebuilds the cached runtime image. |
-| `ADMIN_PASSWORD` secret                   | Password of the admin users `radmin` (read-write) and `stats` (read-only statistics). |
+| `ADMIN_PASSWORD` secret                   | Password of the admin users `admin` (localhost) and `radmin` (remote), and of the read-only statistics users `stats` (localhost) and `rstats` (remote). |
 | `MYSQL_BACKEND_MAX_CONNECTIONS` secret    | Server connections each container opens to MariaDB at most (default `50`). |
 | `PGSQL_BACKEND_MAX_CONNECTIONS` secret    | The same for each PostgreSQL endpoint, primary and replicas (default `10`). |
 | `PROXYSQL_THREADS` secret                 | Worker threads per protocol (default: number of CPU cores at startup). |
