@@ -16,8 +16,11 @@ zerops:
       readinessCheck:
         exec:
           command: test -f /home/zerops/proxysql/ready
+        # Duration strings, as the API expects (the published JSON schema
+        # still says integers, which the API rejects). retryPeriod must be
+        # at least 10s.
         failureTimeout: 120s
-        retryPeriod: 5s
+        retryPeriod: 10s
 
     run:
       base: ubuntu@24.04
