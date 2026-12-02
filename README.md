@@ -75,6 +75,7 @@ managed databases expect.
 | `MYSQL_BACKEND_MAX_CONNECTIONS` secret    | Server connections each container opens to MariaDB at most (default `50`). |
 | `PGSQL_BACKEND_MAX_CONNECTIONS` secret    | The same for each PostgreSQL endpoint, primary and replicas (default `10`). |
 | `PROXYSQL_THREADS` secret                 | Worker threads per protocol (default: number of CPU cores at startup). |
+| `MYSQL_INIT_CONNECT` secret               | SQL run on every new MariaDB backend connection (default `SET SESSION wsrep_sync_wait=1`: causal reads on highly-available, Galera-based MariaDB). Set to an empty value to disable. |
 | `PROXYSQL_ADMIN_SQL` secret               | Admin SQL applied to every container after each start, see below.     |
 
 Change a secret variable in the service's **Environment variables** and restart the service (or deploy) to
