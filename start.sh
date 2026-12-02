@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Renders the ProxySQL configuration from the environment and runs ProxySQL in
-# the foreground of the Zerops runtime container.
+# Discovers the managed MariaDB and PostgreSQL services of the project, renders
+# the ProxySQL configuration for them and runs ProxySQL in the foreground of the
+# Zerops runtime container.
 #
 # The container is stateless: every start builds a fresh configuration
 # database from the rendered proxysql.cnf (--initial). The configuration that
@@ -18,11 +19,6 @@ DATADIR="${PROXYSQL_HOME}/data"
 CNF="${PROXYSQL_HOME}/proxysql.cnf"
 READY_FILE="${PROXYSQL_HOME}/ready"
 
-# Values that reference a service missing from the project are not resolved
-# by Zerops and arrive as the literal text `${...}`. Treat those as unset, so
-# removing the MariaDB or the PostgreSQL service just disables that protocol.
-resolved() { [[ -n "${1:-}" && "$1" != *'${'* ]]; }
-
 # libconfig string literal: backslashes and double quotes escaped.
 q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 
@@ -31,60 +27,152 @@ q() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
 # so an IPv6 wildcard alone would not accept IPv4 connections.
 ifaces() { printf '0.0.0.0:%s;[::]:%s' "$1" "$1"; }
 
-# Hostgroups. The numbers appear in query rules, keep them stable.
-MYSQL_HG=10        # MariaDB service endpoint
-PGSQL_WRITER_HG=20 # PostgreSQL primary (service port 5432)
-PGSQL_READER_HG=21 # PostgreSQL read replicas (service port 5433, HA only)
+# Value of another service's variable, e.g. var mariadb user -> $mariadb_user.
+# Empty when the variable is missing or holds an unresolved reference.
+var() {
+  local name="${1}_${2}"
+  local value="${!name:-}"
+  [[ "$value" == *'${'* ]] && value=""
+  printf '%s' "$value"
+}
 
 MYSQL_PORT=3306
 PGSQL_PORT=5432
 PGSQL_READER_PORT=5433
 
-mysql_on=false
-if resolved "${mysqlBackendHost:-}" && resolved "${mysqlUser:-}" && resolved "${mysqlPassword:-}"; then
-  mysql_on=true
-fi
-pgsql_on=false
-if resolved "${pgsqlBackendHost:-}" && resolved "${pgsqlUser:-}" && resolved "${pgsqlPassword:-}"; then
-  pgsql_on=true
-fi
-if [[ $mysql_on == false && $pgsql_on == false ]]; then
-  log "no database backend configured (mysqlBackend*/pgsqlBackend* variables), refusing to start"
-  exit 1
-fi
-
-# ProxySQL answers the client handshake itself, before it picks a backend, so
-# it reports its own server_version. Report the real backend version: ORMs
-# and drivers choose dialects by it (e.g. Doctrine and Prisma tell MariaDB
-# from MySQL by the "MariaDB" in it). Falls back to a fixed value when the
-# backend cannot be reached at this moment.
-mysql_version="10.6.0-MariaDB"
-pgsql_version="16.0"
-if [[ $mysql_on == true ]]; then
-  v=$(MYSQL_PWD="$mysqlPassword" timeout 10 mariadb --connect-timeout=5 --skip-ssl -N -B \
-        -h "$mysqlBackendHost" -P "${mysqlBackendPort:-3306}" -u "$mysqlUser" -e 'SELECT VERSION()' 2>/dev/null || true)
-  [[ -n "$v" ]] && mysql_version="$v"
-  log "MariaDB backend ${mysqlBackendHost}:${mysqlBackendPort:-3306} reports version ${mysql_version}"
-fi
-pgsql_reader_backend_port=""
-if [[ $pgsql_on == true ]]; then
-  # The replica port exists only on highly-available PostgreSQL services.
-  resolved "${pgsqlBackendReplicaPort:-}" && pgsql_reader_backend_port="$pgsqlBackendReplicaPort"
-  v=$(PGPASSWORD="$pgsqlPassword" PGCONNECT_TIMEOUT=5 timeout 10 psql -X -A -t -w \
-        "host=${pgsqlBackendHost} port=${pgsqlBackendPort:-5432} user=${pgsqlUser} dbname=${pgsqlDatabase:-postgres} sslmode=disable" \
-        -c 'SHOW server_version' 2>/dev/null | awk '{print $1}' || true)
-  [[ -n "$v" ]] && pgsql_version="$v"
-  log "PostgreSQL backend ${pgsqlBackendHost}:${pgsqlBackendPort:-5432} reports version ${pgsql_version}," \
-      "read replicas: ${pgsql_reader_backend_port:-none (single-node service)}"
-fi
-
 # Upper bound of server connections each ProxySQL container opens to each
-# backend endpoint. Every container has its own pool, so the database sees up
+# backend endpoint. Every container has its own pool, so a database sees up
 # to (number of ProxySQL containers) x this value. Keep the total below the
 # database's max_connections minus what other clients need.
 MYSQL_BACKEND_MAX_CONNECTIONS="${MYSQL_BACKEND_MAX_CONNECTIONS:-50}"
 PGSQL_BACKEND_MAX_CONNECTIONS="${PGSQL_BACKEND_MAX_CONNECTIONS:-10}"
 THREADS="${PROXYSQL_THREADS:-$(nproc)}"
+
+# --- Discovery ---------------------------------------------------------------
+#
+# The recipe sets the project's envIsolation to `service@proxysql`: every
+# service of the project exposes its variables to this service, prefixed with
+# its hostname (mariadb_user, db_password, ...). No API token is involved.
+# Managed MariaDB and PostgreSQL services are recognized by the scheme of their
+# connectionString variable; their user, password, hostname and ports are
+# taken from their other variables. Variables are read when the container
+# starts: restart the service after adding or removing a database service or
+# rotating its password.
+#
+# Clients log in to ProxySQL with a database service's own user and password,
+# ProxySQL logs in to that service with them, so the user decides the backend.
+# Services sorted by hostname get consecutive hostgroups:
+#   MariaDB:    10, 11, 12, ...
+#   PostgreSQL: primary 20, 22, 24, ...; read replicas 21, 23, 25, ...
+# A service whose user name is already taken by an earlier service of the same
+# protocol cannot be told apart and is skipped (e.g. two PostgreSQL services
+# both with the default user `db`).
+
+mysql_servers=() mysql_users=()
+pgsql_servers=() pgsql_users=() pgsql_rules=()
+declare -A mysql_seen=() pgsql_seen=()
+mysql_first="" pgsql_first=""
+mysql_hg=10 pgsql_hg=20
+
+mapfile -t candidates < <(compgen -e | sed -n 's/^\([a-z0-9]\{1,25\}\)_connectionString$/\1/p' | sort -u)
+for svc in "${candidates[@]}"; do
+  # Only the scheme is used, so the raw value is fine even if it holds
+  # references (`mysql://${user}:...`).
+  cs_name="${svc}_connectionString"
+  cs="${!cs_name:-}"
+  user=$(var "$svc" user)
+  password=$(var "$svc" password)
+  host=$(var "$svc" hostname)
+  host="${host:-$svc}"
+  [[ -n "$user" && -n "$password" ]] || continue
+
+  case "$cs" in
+    mysql://*)
+      if [[ -n "${mysql_seen[$user]:-}" ]]; then
+        log "skipping MariaDB service ${svc}: its user ${user} is already used by service ${mysql_seen[$user]}"
+        continue
+      fi
+      mysql_seen[$user]=$svc
+      port=$(var "$svc" port); port="${port:-3306}"
+      database=$(var "$svc" dbName); database="${database:-$svc}"
+      mysql_servers+=("{ hostgroup=${mysql_hg}, address=$(q "$host"), port=${port}, max_connections=${MYSQL_BACKEND_MAX_CONNECTIONS}, comment=$(q "$svc") }")
+      mysql_users+=("{ username=$(q "$user"), password=$(q "$password"), default_hostgroup=${mysql_hg}, default_schema=$(q "$database"), active=1 }")
+      log "MariaDB service ${svc}: ${host}:${port}, user ${user} -> hostgroup ${mysql_hg}, ProxySQL port ${MYSQL_PORT}"
+      [[ -z "$mysql_first" ]] && mysql_first=$svc
+      mysql_hg=$((mysql_hg + 1))
+      ;;
+    postgresql://*)
+      if [[ -n "${pgsql_seen[$user]:-}" ]]; then
+        log "skipping PostgreSQL service ${svc}: its user ${user} is already used by service ${pgsql_seen[$user]}"
+        continue
+      fi
+      pgsql_seen[$user]=$svc
+      port=$(var "$svc" port); port="${port:-5432}"
+      # The replica port exists only on highly-available services. Without
+      # it, the reader hostgroup holds the primary, so the reader port and
+      # read routing rules keep working on single-node services.
+      replica_port=$(var "$svc" portReplicas)
+      writer=$pgsql_hg reader=$((pgsql_hg + 1))
+      pgsql_servers+=("{ hostgroup=${writer}, address=$(q "$host"), port=${port}, max_connections=${PGSQL_BACKEND_MAX_CONNECTIONS}, comment=$(q "${svc} primary") }")
+      pgsql_servers+=("{ hostgroup=${reader}, address=$(q "$host"), port=${replica_port:-$port}, max_connections=${PGSQL_BACKEND_MAX_CONNECTIONS}, comment=$(q "${svc} read replicas") }")
+      pgsql_users+=("{ username=$(q "$user"), password=$(q "$password"), default_hostgroup=${writer}, active=1 }")
+      # This user's connections to ProxySQL's reader port go to the replicas.
+      pgsql_rules+=("{ rule_id=$((100 + writer)), active=1, username=$(q "$user"), proxy_port=${PGSQL_READER_PORT}, destination_hostgroup=${reader}, apply=1, comment=$(q "${svc} reader port") }")
+      note=""
+      [[ -z "$replica_port" ]] && note=" (single-node service: the primary)"
+      log "PostgreSQL service ${svc}: ${host}:${port}, user ${user} -> hostgroup ${writer}" \
+          "(ProxySQL port ${PGSQL_PORT}), read replicas ${host}:${replica_port:-$port}${note}" \
+          "-> hostgroup ${reader} (ProxySQL port ${PGSQL_READER_PORT})"
+      [[ -z "$pgsql_first" ]] && pgsql_first=$svc
+      pgsql_hg=$((pgsql_hg + 2))
+      ;;
+  esac
+done
+
+mysql_on=false pgsql_on=false
+(( ${#mysql_users[@]} )) && mysql_on=true
+(( ${#pgsql_users[@]} )) && pgsql_on=true
+if [[ $mysql_on == false && $pgsql_on == false ]]; then
+  log "no MariaDB or PostgreSQL service found. Database services expose their variables to this" \
+      "service when the project's envIsolation variable contains service@${hostname:-proxysql}" \
+      "(or the database service's own envIsolation does). Fix that, then restart this service."
+  exit 1
+fi
+
+# ProxySQL answers the client handshake itself, before it picks a backend, so
+# it reports its own server_version. Report the real version of the first
+# service of each protocol: ORMs and drivers choose dialects by it (e.g.
+# Doctrine and Prisma tell MariaDB from MySQL by the "MariaDB" in it). Their
+# credentials also serve ProxySQL's health monitor. Falls back to a fixed
+# version when the backend cannot be reached at this moment.
+mysql_version="10.6.0-MariaDB" pgsql_version="16.0"
+mysql_monitor_user="monitor" mysql_monitor_password="monitor"
+pgsql_monitor_user="monitor" pgsql_monitor_password="monitor" pgsql_monitor_db="postgres"
+if [[ $mysql_on == true ]]; then
+  s=$mysql_first
+  mysql_monitor_user=$(var "$s" user) mysql_monitor_password=$(var "$s" password)
+  h=$(var "$s" hostname) p=$(var "$s" port)
+  v=$(MYSQL_PWD="$mysql_monitor_password" timeout 10 mariadb --connect-timeout=5 --skip-ssl -N -B \
+        -h "${h:-$s}" -P "${p:-3306}" -u "$mysql_monitor_user" -e 'SELECT VERSION()' 2>/dev/null || true)
+  [[ -n "$v" ]] && mysql_version="$v"
+  log "MySQL protocol reports version ${mysql_version} (service ${s})"
+fi
+if [[ $pgsql_on == true ]]; then
+  s=$pgsql_first
+  pgsql_monitor_user=$(var "$s" user) pgsql_monitor_password=$(var "$s" password)
+  d=$(var "$s" dbName); pgsql_monitor_db="${d:-postgres}"
+  h=$(var "$s" hostname) p=$(var "$s" port)
+  v=$(PGPASSWORD="$pgsql_monitor_password" PGCONNECT_TIMEOUT=5 timeout 10 psql -X -A -t -w \
+        "host=${h:-$s} port=${p:-5432} user=${pgsql_monitor_user} dbname=${pgsql_monitor_db} sslmode=disable" \
+        -c 'SHOW server_version' 2>/dev/null | awk '{print $1}' || true)
+  [[ -n "$v" ]] && pgsql_version="$v"
+  log "PostgreSQL protocol reports version ${pgsql_version} (service ${s})"
+fi
+
+# --- Configuration -----------------------------------------------------------
+
+# libconfig list body: the entries separated by commas.
+list() { local first=1 item; for item in "$@"; do (( first )) || printf ',\n'; printf '  %s' "$item"; first=0; done; }
 
 mkdir -p "$DATADIR"
 rm -f "$READY_FILE"
@@ -112,8 +200,8 @@ mysql_variables=
   interfaces="$(ifaces "$MYSQL_PORT")"
   server_version=$(q "$mysql_version")
   default_schema="information_schema"
-  monitor_username=$(q "${mysqlUser:-monitor}")
-  monitor_password=$(q "${mysqlPassword:-monitor}")
+  monitor_username=$(q "$mysql_monitor_user")
+  monitor_password=$(q "$mysql_monitor_password")
   monitor_enabled=${mysql_on}
   # Highly-available Zerops MariaDB is a Galera cluster behind proxies that
   # send reads to other nodes than writes, so in autocommit mode a SELECT can
@@ -139,9 +227,9 @@ pgsql_variables=
   threads=${THREADS}
   interfaces="$(ifaces "$PGSQL_PORT");$(ifaces "$PGSQL_READER_PORT")"
   server_version=$(q "$pgsql_version")
-  monitor_username=$(q "${pgsqlUser:-monitor}")
-  monitor_password=$(q "${pgsqlPassword:-monitor}")
-  monitor_dbname=$(q "${pgsqlDatabase:-postgres}")
+  monitor_username=$(q "$pgsql_monitor_user")
+  monitor_password=$(q "$pgsql_monitor_password")
+  monitor_dbname=$(q "$pgsql_monitor_db")
   monitor_enabled=${pgsql_on}
   ping_interval_server_msec=60000
   connection_max_age_ms=1800000
@@ -151,55 +239,20 @@ pgsql_variables=
 EOF
 
   if [[ $mysql_on == true ]]; then
-    cat <<EOF
-
-mysql_servers=
-(
-  { hostgroup=${MYSQL_HG}, address=$(q "$mysqlBackendHost"), port=${mysqlBackendPort:-3306}, max_connections=${MYSQL_BACKEND_MAX_CONNECTIONS}, comment="MariaDB service" }
-)
-
-mysql_users=
-(
-  # The same credentials on both sides: clients log in to ProxySQL with the
-  # MariaDB service's user and password, ProxySQL logs in to MariaDB with them.
-  { username=$(q "$mysqlUser"), password=$(q "$mysqlPassword"), default_hostgroup=${MYSQL_HG}, default_schema=$(q "${mysqlDatabase:-$mysqlUser}"), active=1 }
-)
-EOF
+    printf '\nmysql_servers=\n(\n%s\n)\n' "$(list "${mysql_servers[@]}")"
+    printf '\nmysql_users=\n(\n%s\n)\n' "$(list "${mysql_users[@]}")"
   fi
-
   if [[ $pgsql_on == true ]]; then
-    # Without read replicas the reader hostgroup holds the primary, so the
-    # reader port and any read routing rules keep working on single-node
-    # services.
-    reader_port="${pgsql_reader_backend_port:-${pgsqlBackendPort:-5432}}"
-    cat <<EOF
-
-pgsql_servers=
-(
-  { hostgroup=${PGSQL_WRITER_HG}, address=$(q "$pgsqlBackendHost"), port=${pgsqlBackendPort:-5432}, max_connections=${PGSQL_BACKEND_MAX_CONNECTIONS}, comment="PostgreSQL primary" },
-  { hostgroup=${PGSQL_READER_HG}, address=$(q "$pgsqlBackendHost"), port=${reader_port}, max_connections=${PGSQL_BACKEND_MAX_CONNECTIONS}, comment="PostgreSQL read replicas" }
-)
-
-pgsql_users=
-(
-  { username=$(q "$pgsqlUser"), password=$(q "$pgsqlPassword"), default_hostgroup=${PGSQL_WRITER_HG}, active=1 }
-)
-
-pgsql_query_rules=
-(
-  # Everything that arrives on ProxySQL's port ${PGSQL_READER_PORT} goes to the read replicas,
-  # mirroring the service ports of Zerops PostgreSQL. Port ${PGSQL_PORT} goes to the
-  # user's default hostgroup, the primary.
-  { rule_id=100, active=1, proxy_port=${PGSQL_READER_PORT}, destination_hostgroup=${PGSQL_READER_HG}, apply=1, comment="reader port" }
-)
-EOF
+    printf '\npgsql_servers=\n(\n%s\n)\n' "$(list "${pgsql_servers[@]}")"
+    printf '\npgsql_users=\n(\n%s\n)\n' "$(list "${pgsql_users[@]}")"
+    printf '\npgsql_query_rules=\n(\n%s\n)\n' "$(list "${pgsql_rules[@]}")"
   fi
 } > "${CNF}.tmp"
 chmod 600 "${CNF}.tmp"
 mv -f "${CNF}.tmp" "$CNF"
 
 log "starting $(proxysql --version 2>/dev/null | grep -m1 'ProxySQL version')" \
-    "(MySQL protocol: ${mysql_on}, PostgreSQL protocol: ${pgsql_on})"
+    "(MariaDB services: ${#mysql_users[@]}, PostgreSQL services: ${#pgsql_users[@]})"
 # -f: stay in the foreground, -e: no restarting angel process (Zerops restarts
 # the container when ProxySQL dies), --initial: rebuild the configuration
 # database from proxysql.cnf on every start, --idle-threads: idle client

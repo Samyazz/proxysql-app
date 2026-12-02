@@ -1,8 +1,11 @@
 zerops:
-  # ProxySQL in front of the Zerops managed MariaDB and PostgreSQL services
-  # of the same project. One setup serves every environment: the backends,
-  # their credentials and (for highly-available PostgreSQL) the read-replica
-  # port are all taken from the managed services' own variables.
+  # ProxySQL in front of every Zerops managed MariaDB and PostgreSQL service
+  # of the project, discovered on each start (see start.sh). The project's
+  # envIsolation variable must contain `service@proxysql` (the recipe's
+  # import YAML sets it): the database services then expose their variables
+  # to this service, no API token needed. One setup serves every
+  # environment: backends, credentials and (for highly-available PostgreSQL)
+  # the read-replica port all come from the database services' variables.
   - setup: proxysql
     build:
       base: ubuntu@24.04
@@ -47,11 +50,11 @@ zerops:
         # with the databases directly. Reach them from your machine via
         # `zcli vpn up`.
         - port: 3306
-          description: MySQL protocol, routed to the MariaDB service
+          description: MySQL protocol, routed to the MariaDB services by user
         - port: 5432
-          description: PostgreSQL protocol, routed to the PostgreSQL primary
+          description: PostgreSQL protocol, routed to the PostgreSQL primaries by user
         - port: 5433
-          description: PostgreSQL protocol, routed to the PostgreSQL read replicas
+          description: PostgreSQL protocol, routed to the PostgreSQL read replicas by user
         # ProxySQL admin interface (MySQL and PostgreSQL protocol), user
         # `radmin` (or `rstats` for read-only statistics), password in the
         # ADMIN_PASSWORD secret.
@@ -60,22 +63,5 @@ zerops:
         - port: 6132
           description: ProxySQL admin, PostgreSQL protocol
 
-      envVariables:
-        # Backends: the managed services named `mariadb` and `postgresql` in
-        # this project. Remove one of the services and its protocol is
-        # disabled (references to a missing service stay unresolved).
-        mysqlBackendHost: ${mariadb_hostname}
-        mysqlBackendPort: ${mariadb_port}
-        mysqlUser: ${mariadb_user}
-        mysqlPassword: ${mariadb_password}
-        mysqlDatabase: ${mariadb_hostname}
-        pgsqlBackendHost: ${postgresql_hostname}
-        pgsqlBackendPort: ${postgresql_port}
-        # Exists only on highly-available PostgreSQL services. Without it,
-        # ProxySQL's port 5433 is routed to the primary.
-        pgsqlBackendReplicaPort: ${postgresql_portReplicas}
-        pgsqlUser: ${postgresql_user}
-        pgsqlPassword: ${postgresql_password}
-        pgsqlDatabase: ${postgresql_dbName}
       start: ./start.sh
       # start.sh is deployed to /var/www (the default working directory).
