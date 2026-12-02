@@ -1,0 +1,138 @@
+# Zerops x ProxySQL
+
+<!-- #ZEROPS_EXTRACT_START:intro# -->
+[ProxySQL](https://proxysql.com/) 3.0 (Stable series) on a [Zerops](https://zerops.io) Ubuntu runtime service,
+in front of the Zerops managed MariaDB and PostgreSQL services of the project: connection pooling and
+multiplexing, query routing and rules, query statistics, and the same ports and credentials as the
+databases themselves.
+<!-- #ZEROPS_EXTRACT_END:intro# -->
+
+⬇️ **Full recipe page and deploy with one-click**
+
+[![Deploy on Zerops](https://github.com/zeropsio/recipe-shared-assets/blob/main/deploy-button/light/deploy-button.svg)](https://app.zerops.io/recipes/proxysql?environment=production)
+
+This repository is the app of the [ProxySQL recipe](https://github.com/zeropsio/recipes/tree/main/proxysql).
+The recipe's import YAMLs create the services and point them here with `buildFromGit`.
+
+## What is in here
+
+| File          | Purpose                                                                                       |
+|---------------|-----------------------------------------------------------------------------------------------|
+| `zerops.yaml` | Build and runtime configuration: ProxySQL from its official apt repository, ports, and the variables that wire it to the `mariadb` and `postgresql` services |
+| `start.sh`    | Renders `proxysql.cnf` from the environment, starts ProxySQL in the foreground, applies `PROXYSQL_ADMIN_SQL`, signals readiness |
+
+<!-- #ZEROPS_EXTRACT_START:maintenance-guide# -->
+
+## How it works
+
+- **Stateless containers.** Every start renders `proxysql.cnf` from the environment and builds a fresh
+  configuration database from it (`proxysql --initial`). All containers of the service end up with the same
+  configuration, so the service scales horizontally and deploys replace containers one by one.
+- **Backends are the managed services.** ProxySQL connects to the service endpoints `mariadb:3306`,
+  `postgresql:5432` and, on highly-available PostgreSQL, `postgresql:5433` (read replicas). Failover inside the
+  database clusters stays with Zerops; ProxySQL reconnects to the endpoint.
+- **Same ports, same users.** ProxySQL listens on the databases' own ports and accepts the managed services'
+  users (`${mariadb_user}`, `${postgresql_user}`) with their passwords, using them for the backend connections
+  as well. The MariaDB and PostgreSQL protocols are served by ProxySQL's two independent modules.
+
+| ProxySQL port | Protocol   | Routed to                                   | Hostgroup |
+|---------------|------------|---------------------------------------------|-----------|
+| `3306`        | MySQL      | `mariadb:3306`                              | 10        |
+| `5432`        | PostgreSQL | `postgresql:5432`, the primary               | 20        |
+| `5433`        | PostgreSQL | `postgresql:5433`, the read replicas (HA); the primary on single-node services | 21 |
+| `6032`        | MySQL      | ProxySQL admin                               |           |
+| `6132`        | PostgreSQL | ProxySQL admin                               |           |
+
+- **Version reporting.** ProxySQL answers the client handshake itself, so `start.sh` reads the backends' real
+  versions at startup and reports them to clients (ORMs pick their dialect by it, e.g. MariaDB vs. MySQL).
+- **Missing service, disabled protocol.** If the project has no `mariadb` (or `postgresql`) service, the
+  references in `zerops.yaml` stay unresolved and that protocol is left unconfigured.
+
+## Variables for other services
+
+| Variable                              | Content                                                    |
+|---------------------------------------|------------------------------------------------------------|
+| `mysqlConnectionString`               | `mysql://<mariadb user>:…@proxysql:3306/<database>`        |
+| `postgresqlConnectionString`          | `postgresql://<postgresql user>:…@proxysql:5432/<database>`|
+| `postgresqlConnectionStringReplicas`  | the same on port `5433`, read replicas                     |
+| `mysqlPort`, `postgresqlPort`, `postgresqlReplicasPort` | `3306`, `5432`, `5433`                   |
+
+Reference them from your app's `zerops.yaml`, e.g. `DATABASE_URL: ${proxysql_postgresqlConnectionString}`.
+TLS is optional on the client side (ProxySQL generates a certificate per container); backend connections are
+plaintext inside the project's private network, as the managed databases expect.
+
+## Configuration
+
+| Where                                     | What                                                                  |
+|-------------------------------------------|-----------------------------------------------------------------------|
+| `proxysql=3.0.13` in `run.prepareCommands` | ProxySQL version. Written literally so that changing it rebuilds the cached runtime image. |
+| `ADMIN_PASSWORD` secret                   | Password of the admin users `radmin` (read-write) and `stats` (read-only statistics). |
+| `MYSQL_BACKEND_MAX_CONNECTIONS` secret    | Server connections each container opens to MariaDB at most (default `50`). |
+| `PGSQL_BACKEND_MAX_CONNECTIONS` secret    | The same for each PostgreSQL endpoint, primary and replicas (default `10`). |
+| `PROXYSQL_THREADS` secret                 | Worker threads per protocol (default: number of CPU cores at startup). |
+| `PROXYSQL_ADMIN_SQL` secret               | Admin SQL applied to every container after each start, see below.     |
+
+Change a secret variable in the service's **Environment variables** and restart the service (or deploy) to
+apply it.
+
+### Durable customization: `PROXYSQL_ADMIN_SQL`
+
+Changes made on the admin interface live only in the container where they were made, until it restarts.
+For query rules, additional users and variables that must hold on every container, put the statements into
+the `PROXYSQL_ADMIN_SQL` secret variable. They are executed through the MySQL-protocol admin interface
+after every start, before the container is marked ready; a failing statement stops the start, and the
+deploy (or restart) fails with the error in the runtime log. Load each change to runtime, there is no need
+to save it to disk:
+
+```sql
+-- Cache a heavy report query for 5 s (MariaDB)
+INSERT INTO mysql_query_rules (rule_id, active, match_digest, cache_ttl, apply)
+  VALUES (1, 1, '^SELECT .* FROM report_', 5000, 1);
+LOAD MYSQL QUERY RULES TO RUNTIME;
+
+-- An additional PostgreSQL user created in the database (CREATE ROLE ... LOGIN PASSWORD ...)
+INSERT INTO pgsql_users (username, password, default_hostgroup) VALUES ('reporting', '<password>', 21);
+LOAD PGSQL USERS TO RUNTIME;
+```
+
+Rule IDs 100 and up are used by the generated configuration. To change the generated part itself, fork
+this repository, edit `start.sh` and deploy your fork to the `proxysql` service.
+
+## Administration
+
+In the `proxysql` service's terminal (`admin` may log in from localhost only):
+
+```shell
+MYSQL_PWD="$ADMIN_PASSWORD" mariadb -h 127.0.0.1 -P 6032 -u admin
+PGPASSWORD="$ADMIN_PASSWORD" psql "host=127.0.0.1 port=6132 user=admin dbname=admin"
+```
+
+From another service, or from your machine over `zcli vpn up`, use the `radmin` user on `proxysql:6032`
+(`proxysql.zerops:6032` over VPN). Each container has its own admin interface and statistics; the service
+hostname reaches one of them.
+
+```sql
+SELECT hostgroup, srv_host, srv_port, status, ConnUsed, ConnFree, Queries FROM stats_pgsql_connection_pool;
+SELECT hostgroup, srv_host, srv_port, status, ConnUsed, ConnFree, Queries FROM stats_mysql_connection_pool;
+SELECT count_star, sum_time, digest_text FROM stats_mysql_query_digest ORDER BY sum_time DESC LIMIT 10;
+```
+
+## Compatibility notes
+
+- **PostgreSQL protocol support is younger than the MySQL one.** ProxySQL 3.0.x does not support, among
+  others, `LISTEN`/`NOTIFY`, named portals (cursor-based fetching, e.g. JDBC `setFetchSize`), the extended
+  protocol `Flush` message, and mixed per-column result formats. Simple and extended queries, prepared
+  statements, transactions and `COPY ... FROM STDIN` work. Java clients that hit portal errors work with
+  `preferQueryMode=simple`; for Go's pgx use text result formats or `QueryExecModeSimpleProtocol`. Connect
+  directly to `postgresql:5432` for anything else.
+- **Multiplexing is disabled per session** when a session creates temporary tables, uses user variables,
+  `LOCK`, `GET_LOCK()` or `SQL_CALC_FOUND_ROWS` (MySQL), or keeps a transaction open; such sessions keep their
+  backend connection, as without a proxy.
+- **Read replicas are asynchronous to the reader.** Port `5433` may serve data slightly behind the primary.
+  Send reads that must see their own writes to `5432`.
+- **New database users.** ProxySQL authenticates clients itself, so a user created in the database must
+  also be added to `mysql_users`/`pgsql_users` (see `PROXYSQL_ADMIN_SQL`) with its cleartext password.
+
+<!-- #ZEROPS_EXTRACT_END:maintenance-guide# -->
+
+Need help setting your project up? Join [Zerops Discord community](https://discord.gg/zeropsio).

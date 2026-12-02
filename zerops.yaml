@@ -1,0 +1,87 @@
+zerops:
+  # ProxySQL in front of the Zerops managed MariaDB and PostgreSQL services
+  # of the same project. One setup serves every environment: the backends,
+  # their credentials and (for highly-available PostgreSQL) the read-replica
+  # port are all taken from the managed services' own variables.
+  - setup: proxysql
+    build:
+      base: ubuntu@24.04
+      # Nothing to compile, the artifact is the start script.
+      deployFiles:
+        - start.sh
+
+    deploy:
+      # Traffic switches to a new container once ProxySQL listens with the
+      # full configuration applied (start.sh writes the marker file last).
+      readinessCheck:
+        exec:
+          command: test -f /home/zerops/proxysql/ready
+        failureTimeout: 120s
+        retryPeriod: 5s
+
+    run:
+      base: ubuntu@24.04
+      # Installed into the runtime image, which Zerops caches and reuses for
+      # every new container, and rebuilds only when these commands change.
+      prepareCommands:
+        - sudo apt-get update
+        - sudo apt-get install -y --no-install-recommends ca-certificates curl gnupg
+        # ProxySQL's official apt repository of the 3.0.x Stable series.
+        - |
+          curl -fsSL https://repo.proxysql.com/ProxySQL/proxysql-3.0.x/repo_pub_key.gpg | sudo gpg --dearmor -o /usr/share/keyrings/proxysql.gpg
+          echo "deb [signed-by=/usr/share/keyrings/proxysql.gpg] https://repo.proxysql.com/ProxySQL/proxysql-3.0.x/noble/ ./" | sudo tee /etc/apt/sources.list.d/proxysql.list
+        - sudo apt-get update
+        # The ProxySQL version is pinned literally on purpose: the runtime
+        # image cache is keyed by the text of these commands, so changing it
+        # here is what rebuilds the image. The MariaDB and PostgreSQL clients
+        # are used by start.sh and for administration over the terminal.
+        - sudo apt-get install -y --no-install-recommends proxysql=3.0.13 mariadb-client postgresql-client
+        # The package's systemd units are not used, start.sh runs ProxySQL.
+        - sudo rm -f /etc/proxysql.cnf
+
+      ports:
+        # Private network only, TCP. Clients use the ports they would use
+        # with the databases directly. Reach them from your machine via
+        # `zcli vpn up`.
+        - port: 3306
+          description: MySQL protocol, routed to the MariaDB service
+        - port: 5432
+          description: PostgreSQL protocol, routed to the PostgreSQL primary
+        - port: 5433
+          description: PostgreSQL protocol, routed to the PostgreSQL read replicas
+        # ProxySQL admin interface (MySQL and PostgreSQL protocol), user
+        # `radmin` (or `stats` for read-only statistics), password in the
+        # ADMIN_PASSWORD secret.
+        - port: 6032
+          description: ProxySQL admin, MySQL protocol
+        - port: 6132
+          description: ProxySQL admin, PostgreSQL protocol
+
+      envVariables:
+        # Backends: the managed services named `mariadb` and `postgresql` in
+        # this project. Remove one of the services and its protocol is
+        # disabled (references to a missing service stay unresolved).
+        mysqlBackendHost: ${mariadb_hostname}
+        mysqlBackendPort: ${mariadb_port}
+        mysqlUser: ${mariadb_user}
+        mysqlPassword: ${mariadb_password}
+        mysqlDatabase: ${mariadb_hostname}
+        pgsqlBackendHost: ${postgresql_hostname}
+        pgsqlBackendPort: ${postgresql_port}
+        # Exists only on highly-available PostgreSQL services. Without it,
+        # ProxySQL's port 5433 is routed to the primary.
+        pgsqlBackendReplicaPort: ${postgresql_portReplicas}
+        pgsqlUser: ${postgresql_user}
+        pgsqlPassword: ${postgresql_password}
+        pgsqlDatabase: ${postgresql_dbName}
+
+        # For other services, in the style of the managed databases'
+        # variables: e.g. DATABASE_URL: ${proxysql_postgresqlConnectionString}
+        mysqlPort: "3306"
+        postgresqlPort: "5432"
+        postgresqlReplicasPort: "5433"
+        mysqlConnectionString: mysql://${mariadb_user}:${mariadb_password}@proxysql:3306/${mariadb_hostname}
+        postgresqlConnectionString: postgresql://${postgresql_user}:${postgresql_password}@proxysql:5432/${postgresql_dbName}
+        postgresqlConnectionStringReplicas: postgresql://${postgresql_user}:${postgresql_password}@proxysql:5433/${postgresql_dbName}
+      start: ./start.sh
+      # start.sh is deployed to /var/www (the default working directory).
